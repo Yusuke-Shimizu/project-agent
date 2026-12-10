@@ -40,9 +40,13 @@ Context Agent）。技術勉強会の登壇デモとして作っている。
 | [code/scripts/check_propose.py](code/scripts/check_propose.py) | 起案をエージェントを通さず確かめる（`--dry-run` は GitHub に触らない） |
 | [docs/github_app.md](docs/github_app.md) | 起案に使う GitHub App の作り方（**作成はブラウザでしかできない**） |
 | [code/scripts/check_gateway.py](code/scripts/check_gateway.py) | Gateway の MCP を直接叩いて確かめる（エージェントを通さない） |
+| [code/scripts/check_runtime_permissions.py](code/scripts/check_runtime_permissions.py) | Runtime ロールに要る権限を**まとめて1回で**確認する（`AccessDenied` を1つずつ踏まないため） |
 | [code/scripts/teardown.sh](code/scripts/teardown.sh) | デモ用リソースの後片付け |
 | [code/slack/ingress.py](code/slack/ingress.py) | Slack の受け口。署名検証して worker に非同期で投げ、即 200 を返す |
 | [code/slack/worker.py](code/slack/worker.py) | 「考え中…」を先に投げ、`InvokeAgentRuntime` の結果で `chat.update` する |
+| [code/slack/interactive.py](code/slack/interactive.py) | 起案ボタンの受け口。署名検証して propose_worker に非同期で投げ、即 200 を返す（`ingress.py` と**別 Lambda**） |
+| [code/slack/propose_worker.py](code/slack/propose_worker.py) | 承認された起案を作る。`InvokeAgentRuntime` → PR → `chat.update` でボタンだけ外す |
+| [code/slack/proposal.py](code/slack/proposal.py) | `[[PROPOSE]]` 行とボタンの受け渡し形式。**worker と interactive の間の契約** |
 | [infrastructure/](infrastructure/) | CDK (Python)。`KaiKnowledgeStack` が S3 と Managed KB、`KaiToolsStack` がツール Lambda と Gateway、`KaiSlackStack` が Slack の入口を持ち、`KaiWritebackStack` が起案 Lambda と GitHub App のシークレット箱を持つ |
 | [code/runtime/app.py](code/runtime/app.py) | AgentCore Runtime の入口。`build_agent()` を呼ぶだけ |
 | [agentcore/](agentcore/) | AgentCore CLI の設定と CDK。`aws-targets.json` は各自で作る |
@@ -93,56 +97,57 @@ L4b まで済んだ状態を一度に作る順番。段ごとの経緯は上の�
 CDK CLI は `npx -y aws-cdk@2.1134.0` で固定している（`aws-cdk-lib` 2.263 が CLI 2.1134
 以上を要求し、グローバルに入れた CLI がそれより古いことがあるため）。
 
-順番が決まっている理由は 2 つ。**KB ID は Runtime の環境変数に要り、Runtime のロール ARN は
-KB・Tools スタックの権限付与に要る**。なので KB → Runtime → 残り全部、の順になる。
+デプロイは **AgentCore Runtime → CDK 全スタック** の 2 回。Runtime は AgentCore CLI
+（別の CDK アプリ）の持ち物なので、こちらの CDK には入れていない。その代わり、
+CDK 側に要る Runtime のロール ARN と Runtime ARN は
+[infrastructure/app.py](infrastructure/app.py) が `agentcore/.cli/deployed-state.json`
+（CLI がデプロイのたびに書く状態ファイル）から**自動で引く**。KB ID も Runtime が
+`KaiKnowledgeStack` の出力から実行時に引くので、手で受け渡す値は無い。
 
-### 1. KB を作って正本を入れる
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack
-uv run python code/scripts/seed_knowledge.py
-```
-
-`seed_knowledge.py` は S3 に同期し、Ingestion job を起こして完了まで待つ（`--no-ingest`
-で同期だけ）。バケット名はスタックの出力から自動で引く。スタックの出力 `KnowledgeBaseId`
-を**控える**（`SeedKnowledgeRoleArn` も 7 で使う）。
-
-この時点では Runtime がまだ無いので、synth 冒頭の `runtimeRoleArn が無い` 警告は無視してよい。
-
-### 2. AgentCore Runtime をデプロイする
-
-[agentcore/agentcore.json](agentcore/agentcore.json) の `envVars` の `KAI_KB_ID` を
-1 で控えた ID に書き換える（`KAI_SEARCH=kb` / `KAI_KNOWLEDGE_SOURCE=s3` /
-`KAI_TOOLS=gateway` は設定済み）。
+### 1. AgentCore Runtime をデプロイする
 
 ```sh
 cp agentcore/aws-targets.json.example agentcore/aws-targets.json   # 自分のアカウントを書く
 npx -y @aws/agentcore@latest deploy --target personal --yes
 ```
 
-出力の **RoleArn と RuntimeArn を控える**。Gateway はまだ無いが、ツールは実行時に
-`tools/list` で拾うので、あとから Gateway を作れば Runtime の再デプロイは要らない。
+KB も Gateway もまだ無いが、Runtime はどちらも実行時に引く（KB ID とバケット名は
+`KaiKnowledgeStack` の出力、ツールは Gateway の `tools/list`）ので、あとから作れば
+Runtime の再デプロイは要らない。
 
-### 3. Runtime のロール ARN を固定する
-
-```sh
-echo 'export KAI_RUNTIME_ROLE_ARN=<RoleArn>' >> .envrc.local && direnv allow
-```
-
-以降の CDK デプロイはすべてこれを読む。**付け忘れると Runtime ロールの権限が差分として
-消える**（`bedrock:Retrieve` / `s3:GetObject` / `InvokeGateway` / `DescribeStacks`）。
-CDK は成功してしまい、エージェントが 500 を返すまで気づけない。`cdk diff` に
-`[-] AWS::IAM::Policy RuntimeRole/Policy` が出たらそれ。`KaiWritebackStack` は
-`KaiToolsStack` → `KaiKnowledgeStack` に依存するので、**どのスタックを指定しても
-3 つとも更新される**（2026-08-09 にこれで台本が 0/8 になった）。
-
-`-c runtimeRoleArn=<RoleArn>` を毎回付けても同じだが、環境変数の方が付け忘れない。
-
-### 4. 残りのスタックを全部デプロイする
+### 2. CDK のスタックを全部デプロイする
 
 ```sh
-npx -y aws-cdk@2.1134.0 deploy --all -c runtimeArn=<RuntimeArn> -c writebackTarget=on
+npx -y aws-cdk@2.1134.0 deploy --all -c writebackTarget=on
 ```
+
+synth の冒頭に `[info] runtimeRoleArn を agentcore/.cli/deployed-state.json から取った`
+が出ていれば、Runtime ロールへの権限付与が入る。**分からなければ synth が止まる**
+（`[中止] runtimeRoleArn が分からない`）。通してしまうと Runtime ロールの権限が差分として
+消え（`bedrock:Retrieve` / `s3:GetObject` / `InvokeGateway` / `DescribeStacks`）、CDK は
+成功するのにエージェントが 500 を返すため（2026-08-09 にこれで台本が 0/8 になった）。
+`cdk diff` に `[-] AWS::IAM::Policy RuntimeRole/Policy` が出たらそれ。
+**Runtime をまだ作っていない段で CDK だけ先に入れたいときだけ**
+`-c allowNoRuntimeRole=true` で飛ばせる。
+
+デプロイのあと、要る権限がそろっているかは1回で確認できる:
+
+```sh
+uv run python code/scripts/check_runtime_permissions.py
+```
+
+`AccessDenied` は1つ直すと次が出る（`DescribeStacks` → `ListBucket` → `GetObject` →
+`Retrieve` → `InvokeGateway` の順に露出した）。このスクリプトは
+`iam:SimulatePrincipalPolicy` で**いま実際に許可されているか**を見るので、**足りないものが
+一度に全部出る**。CDK で付けたか手で付けたかにも依らないので、手で足したポリシーを
+消したあとの確認にも使える。要否は `agentcore.json` の envVars から決める
+（`KAI_TOOLS=gateway` なら Runtime は正本にも KB にも触らないので、見るのは
+`InvokeGateway` と `DescribeStacks` の 2 つだけ）。
+
+状態ファイルの ARN は**デプロイ先と同じアカウントのときだけ**使う（ファイル自体は
+コミットされているので、clone した人が他人の ARN を拾わないように）。明示したいときは
+`-c runtimeRoleArn=...` / `-c runtimeArn=...` か環境変数 `KAI_RUNTIME_ROLE_ARN` が優先される。
+`-c agentcoreTarget=...` で `personal` 以外のターゲットも読める。
 
 これで次が揃う:
 
@@ -151,11 +156,20 @@ npx -y aws-cdk@2.1134.0 deploy --all -c runtimeArn=<RuntimeArn> -c writebackTarg
 | `KaiKnowledgeStack` | S3・Managed KB・Runtime ロールへの読み取り権限・CI 用の OIDC ロール |
 | `KaiToolsStack` | ツール Lambda と Gateway（インバウンド認証は `AWS_IAM`。Cognito は使わない） |
 | `KaiWritebackStack` | 起案 Lambda と GitHub App のシークレット箱。`writebackTarget=on` で Gateway の 2 つめのターゲットに載る |
-| `KaiSlackStack` | API GW + ingress / worker Lambda と Slack のシークレット箱。`runtimeArn` を渡したときだけ作られる |
+| `KaiSlackStack` | API GW（`/slack/events` と `/slack/interactive`）+ Lambda 4 本（ingress / worker / interactive / propose_worker）と Slack のシークレット箱。Runtime ARN が分かったときだけ作られる |
 
 Runtime ロールには `s3:PutObject` を与えない（エージェントは read-only。§5.2）。
 
-### 5. 秘密値を入れる（本人が手で）
+### 3. 正本を KB に入れる
+
+```sh
+uv run python code/scripts/seed_knowledge.py
+```
+
+S3 に同期し、Ingestion job を起こして完了まで待つ（`--no-ingest` で同期だけ）。
+バケット名と KB ID はスタックの出力から自動で引く。
+
+### 4. 秘密値を入れる（本人が手で）
 
 `KaiSlackStack` と `KaiWritebackStack` は **Secrets Manager の箱だけ作り、値は入れない**
 （`REPLACE_ME` のまま）。
@@ -173,7 +187,7 @@ GitHub App: 作成と秘密鍵の投入は [docs/github_app.md](docs/github_app.
 「PR 必須・承認 1 件・必須チェック 2 つ」を掛けている。**起案は PR を立てるところまでで、
 マージするのは人。**
 
-### 6. Slack App を設定する
+### 5. Slack App を設定する
 
 - 出力された `SlackEventsUrl` を **Event Subscriptions** の Request URL に登録する
 - **Subscribe to bot events に `app_mention` を足して Save** し、**Reinstall to Workspace** する
@@ -181,7 +195,16 @@ GitHub App: 作成と秘密鍵の投入は [docs/github_app.md](docs/github_app.
 - **Socket Mode は Off にする。** ON のままだと Slack は WebSocket でしか配信せず、
   Request URL が Verified でも API Gateway には何も届かない（§10-22）
 
-### 7. 正本の同期を CI に任せる
+起案のボタン（L4c）を使うなら、**もう 1 つ URL を登録する**:
+
+- 出力された `SlackInteractiveUrl` を **Interactivity & Shortcuts** の Request URL に
+  登録して On にする。**`SlackEventsUrl` とは別の URL**（受け口の Lambda も別）
+- **入れ忘れると、ボタンは出るのに押すとエラーになる。** Slack から API Gateway に
+  何も届かないので、AWS 側のログには痕跡が残らない
+- **スコープの追加と Reinstall は要らない。** 使うのは `chat.postMessage` /
+  `chat.update` / `chat.getPermalink` / `auth.test` で、どれも `chat:write` に収まる
+
+### 6. 正本の同期を CI に任せる
 
 ```sh
 gh secret set AWS_SEED_ROLE_ARN --body <KaiKnowledgeStack の SeedKnowledgeRoleArn>
@@ -210,7 +233,7 @@ GitHub は prefix を名前ベース（`repo:owner/name`）から ID ベース
 OIDC プロバイダはアカウントに 1 つしか作れないため CDK では作らず ARN で参照している。
 無いアカウントで使うなら先に `aws iam create-open-id-connect-provider` が要る。
 
-### 8. 確かめる
+### 7. 確かめる
 
 下から順に、**エージェントを通さない確認を先に**やる。落ちた層がそのまま分かる。
 
@@ -232,6 +255,18 @@ uv run python code/scripts/run_demo_script.py --runtime --repeat 3   # Runtime �
 aws logs tail /aws/lambda/<SlackIngress の関数名> --follow
 ```
 
+起案のボタンが効かないときは**別の Lambda を見る**（経路が分かれているため、
+ingress のログには何も出ない）:
+
+```sh
+aws logs tail /aws/lambda/<SlackInteractive の関数名> --follow
+```
+
+| ログの出方 | 原因 |
+| --- | --- |
+| 1 行も出ない | `SlackInteractiveUrl` が Interactivity に未登録（上の「5. Slack App を設定する」） |
+| `署名検証に失敗した` | `kai/slack` の `signing_secret` が App の値と合っていない |
+
 ## 運用
 
 ### doc を消したとき
@@ -249,7 +284,7 @@ aws logs tail /aws/lambda/<SlackIngress の関数名> --follow
 
 | 戻したいもの | やり方 | Runtime 再デプロイ |
 | --- | --- | --- |
-| 起案ツールをエージェントから隠す（L4a 相当） | `npx -y aws-cdk@2.1134.0 deploy --all -c runtimeArn=<RuntimeArn> -c writebackTarget=off` | 不要（`tools/list` が 2 つに戻る） |
+| 起案ツールをエージェントから隠す（L4a 相当） | `npx -y aws-cdk@2.1134.0 deploy --all -c writebackTarget=off` | 不要（`tools/list` が 2 つに戻る） |
 | ツールをプロセス内 `@tool` に戻す（§4.3） | `agentcore.json` の `KAI_TOOLS` を `local` にしてデプロイし直す | 要 |
 
 `KAI_TOOLS` を切り替えても**同じコードのまま**で、差し替わるのはツールの呼ばれ方だけ。
@@ -267,7 +302,7 @@ aws logs tail /aws/lambda/<SlackIngress の関数名> --follow
 | `KAI_SEARCH` | `local` | 検索の実装。`kb` にすると Managed KB の Retrieve を使う |
 | `KAI_TOOLS` | `local` | ツールの呼ばれ方。`gateway` にすると Gateway 経由の MCP になる |
 | `KAI_GATEWAY_URL` | — | 省略時は `KaiToolsStack` の出力から引く |
-| `KAI_KB_ID` | — | `kb` のときの Knowledge Base ID |
+| `KAI_KB_ID` | — | `kb` のときの Knowledge Base ID。省略時は `KaiKnowledgeStack` の出力から引く |
 | `KAI_RERANK` | `managed` | マネージド reranker。`none` で切る |
 | `KAI_MODEL_ID` | `global.anthropic.claude-sonnet-5` | Bedrock の推論プロファイル |
 | `KAI_WRITEBACK_REPO` | `Yusuke-Shimizu/kai-knowledge` | 起案の PR を出す先 |
