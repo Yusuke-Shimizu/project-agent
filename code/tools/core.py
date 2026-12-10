@@ -205,6 +205,20 @@ def _default_root() -> pathlib.Path:
 STACK_NAME = "KaiKnowledgeStack"
 
 
+def _stack_output(key: str) -> str | None:
+    """`KaiKnowledgeStack` の出力を 1 つ引く。無ければ None。"""
+    import boto3
+
+    cfn = boto3.client(
+        "cloudformation", region_name=os.environ.get("AWS_REGION", "ap-northeast-1")
+    )
+    stacks = cfn.describe_stacks(StackName=STACK_NAME)["Stacks"]
+    for output in stacks[0].get("Outputs", []):
+        if output["OutputKey"] == key:
+            return output["OutputValue"]
+    return None
+
+
 def resolve_bucket() -> str:
     """バケット名を環境変数か CloudFormation の出力から決める。
 
@@ -214,19 +228,29 @@ def resolve_bucket() -> str:
     """
     if bucket := os.environ.get("KAI_KNOWLEDGE_BUCKET"):
         return bucket
-
-    import boto3
-
-    cfn = boto3.client(
-        "cloudformation", region_name=os.environ.get("AWS_REGION", "ap-northeast-1")
-    )
-    stacks = cfn.describe_stacks(StackName=STACK_NAME)["Stacks"]
-    for output in stacks[0].get("Outputs", []):
-        if output["OutputKey"] == "KnowledgeBucketName":
-            return output["OutputValue"]
+    if bucket := _stack_output("KnowledgeBucketName"):
+        return bucket
     raise RuntimeError(
         f"{STACK_NAME} に KnowledgeBucketName の出力が無い。"
         "KAI_KNOWLEDGE_BUCKET を明示するか、先に cdk deploy する"
+    )
+
+
+def resolve_kb_id() -> str:
+    """KB ID を環境変数か CloudFormation の出力から決める。
+
+    バケット名と同じ扱い。以前は `agentcore.json` に literal で書いていたため、
+    KB を作り直すたびに書き換えて Runtime をデプロイし直す必要があり、
+    `cdk deploy` と `agentcore deploy` の順番を縛っていた。スタックから引けば
+    どちらを先にデプロイしてもよい。
+    """
+    if kb_id := os.environ.get("KAI_KB_ID"):
+        return kb_id
+    if kb_id := _stack_output("KnowledgeBaseId"):
+        return kb_id
+    raise RuntimeError(
+        f"{STACK_NAME} に KnowledgeBaseId の出力が無い。"
+        "KAI_KB_ID を明示するか、先に cdk deploy する"
     )
 
 
@@ -369,12 +393,7 @@ def _search_kb(
     """
     import boto3
 
-    kb_id = os.environ.get("KAI_KB_ID")
-    if not kb_id:
-        raise RuntimeError(
-            "KAI_SEARCH=kb のときは KAI_KB_ID が要る。"
-            "seed_knowledge.py の出力か、CloudFormation の KaiKnowledgeStack から取る"
-        )
+    kb_id = resolve_kb_id()
 
     # Managed KB は vectorSearchConfiguration を受け付けない（§10-10）
     config: dict = {"numberOfResults": max(limit * 3, 12)}
