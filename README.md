@@ -48,247 +48,6 @@ Context Agent）。技術勉強会の登壇デモとして作っている。
 | [agentcore/](agentcore/) | AgentCore CLI の設定と CDK。`aws-targets.json` は各自で作る |
 | [.github/workflows/seed-knowledge.yml](.github/workflows/seed-knowledge.yml) | main へのマージで `seed_knowledge.py` → `check_retrieve.py` を回す。PR では front matter の検証だけ |
 
-## 使い方
-
-```sh
-uv sync --extra dev
-```
-
-ツール単体（AWS 不要）:
-
-```sh
-uv run python -m tools.core "マルチテナント 物理分離"
-uv run python -m tools.core --doc DEC-003a
-uv run pytest
-```
-
-エージェント（Bedrock を呼ぶ）:
-
-```sh
-uv run python code/scripts/ask.py "非同期処理は Step Functions で組む予定です"
-uv run python code/scripts/run_demo_script.py --repeat 3
-```
-
-正本を S3 に置き、KB に取り込む（L1a / L1b）:
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack
-uv run python code/scripts/seed_knowledge.py
-```
-
-`seed_knowledge.py` は S3 に同期したあと Ingestion job を起こして完了まで待つ
-（`--no-ingest` で同期だけ）。
-
-**doc を消した回は、索引からも消えたことを確認してから終わる。** Ingestion job が
-「削除 0 件」で COMPLETE したのに索引には残っていた、という取りこぼしを一度観測して
-いるため（間欠的で、同じ手順でも再現しない）。放っておくと**正本から消えた doc が
-エージェントの検索で返り続ける**ので、静かに間違える。
-
-確認して消えていればそれで終わり（Ingestion は 1 回）。残っていたときだけ取り込み直して
-もう一度確認し、それでも残れば異常終了する。**回数ではなく状態で判断する**ので、
-「消えたはずだが確認していない」状態にはならない。
-
-索引の出来は**エージェントを通さずに**確かめる:
-
-```sh
-uv run python code/scripts/check_retrieve.py --show
-```
-
-CDK CLI を `npx` で固定しているのは、`aws-cdk-lib` 2.263 が CLI 2.1134 以上を要求する一方、
-グローバルに入れた CLI がそれより古いことがあるため。バケット名は
-`seed_knowledge.py` がスタックの出力から自動で引く。
-
-### 同期を CI に任せる
-
-`knowledge_base/` を触る PR が main にマージされると
-[seed-knowledge.yml](.github/workflows/seed-knowledge.yml) が同じスクリプトを流し、
-続けて `check_retrieve.py` で**引き当てまで**確かめる。Ingestion が COMPLETE でも
-引けるとは限らないので、取り込みの成否だけでは足りない。
-PR の側では AWS に触らず `--dry-run` で front matter を検証するだけなので、
-壊れた Markdown は**マージ前に**落ちる。一度だけ以下の設定が要る:
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack -c runtimeRoleArn=<RuntimeRoleArn>
-gh secret set AWS_SEED_ROLE_ARN --body <出力された SeedKnowledgeRoleArn>
-```
-
-L1d 以降は `-c runtimeRoleArn` を**必ず付ける**。付け忘れると `if runtime_role_arn:` が
-素通りして、Runtime ロールに与えた `bedrock:Retrieve` と `s3:GetObject` が
-差分として消える（エージェントが KB を読めなくなる）。`cdk diff` に
-`[-] AWS::IAM::Policy RuntimeRole/Policy` が出たらそれ。
-
-**同じことが `KaiToolsStack` でも起きる**（`InvokeGateway` と `DescribeStacks` が消え、
-エージェントは Gateway の URL を引けずに 500 を返す）。`KaiWritebackStack` は
-`KaiToolsStack` に依存するので、**書き戻しだけをデプロイしたつもりでも 3 スタックが
-更新される** ―― 2026-08-09 にこれで台本が 0/8 になった。
-
-そのため context の代わりに環境変数でも渡せるようにしてある。**`.envrc.local` に
-書いておけば付け忘れが起きない**（`.gitignore` 済み）:
-
-```sh
-echo 'export KAI_RUNTIME_ROLE_ARN=<RuntimeRoleArn>' >> .envrc.local && direnv allow
-```
-
-どちらも無いときは synth の冒頭に警告が出る。**CDK 自体は成功してしまう**ので、
-気づけるのはこの警告か、あとでエージェントが 500 を返すときだけ。
-
-ロールは GitHub の OIDC で引き受ける（アクセスキーは置かない）。信頼するのは
-**このリポジトリの main の ref だけ**で、権限も `knowledge_base/` prefix への
-読み書きと Ingestion job の起動に限る。`raw/` には触れない。
-
-別のリポジトリで使うなら、信頼する `sub` の prefix を確認して差し替える:
-
-```sh
-gh api /repos/<owner>/<name>/actions/oidc/customization/sub   # sub_claim_prefix を見る
-npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack -c githubSubPrefixes=<その値> ...
-```
-
-GitHub は prefix を名前ベース（`repo:owner/name`）から ID ベース
-（`repo:owner@123/name@456`）へ移行中で、**どちらが発行されるかはリポジトリごとに違う**。
-食い違うと `Not authorized to perform sts:AssumeRoleWithWebIdentity` で落ちる。
-OIDC プロバイダはアカウントに 1 つしか作れないため CDK では作らず ARN で参照している。
-無いアカウントで使うなら先に `aws iam create-open-id-connect-provider` が要る。
-
-読み口を S3 に向けて台本を流すと、ローカル直読みと**同じ答え**が返る（L1a の完了条件）:
-
-```sh
-export KAI_KNOWLEDGE_SOURCE=s3
-uv run python code/scripts/run_demo_script.py
-```
-
-検索そのものを KB に差し替える（L1c）:
-
-```sh
-export KAI_SEARCH=kb KAI_KB_ID=...   # ID は seed_knowledge.py の出力に出る
-uv run python code/scripts/run_demo_script.py --repeat 3
-```
-
-AgentCore Runtime にデプロイして、そこで台本を流す（L1d）:
-
-```sh
-cp agentcore/aws-targets.json.example agentcore/aws-targets.json   # 自分のアカウントを書く
-npx -y @aws/agentcore@latest deploy --target personal --yes
-npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack -c runtimeRoleArn=<出力された RoleArn>
-uv run python code/scripts/run_demo_script.py --runtime --repeat 3
-```
-
-Runtime のロールは AgentCore CLI 側の CDK が作るが、**KB とバケットは
-`KaiKnowledgeStack` の持ち物**なので、そこへのアクセス許可は後者から context 経由で
-与える。§5.2 のとおり `s3:PutObject` は与えない（エージェントは read-only）。
-
-Slack から使えるようにする（L2）:
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiSlackStack -c runtimeArn=<出力された RuntimeArn>
-```
-
-`KaiSlackStack` は **Secrets Manager の箱だけ作り、値は入れない**（`REPLACE_ME` のまま）。
-Bot Token と Signing Secret は**本人が**入れる:
-
-```sh
-aws secretsmanager put-secret-value --secret-id kai/slack \
-  --secret-string '{"bot_token":"xoxb-...","signing_secret":"..."}'
-```
-
-Slack App 側では、出力された `SlackEventsUrl` を **Event Subscriptions** の Request URL に
-登録し、**Subscribe to bot events に `app_mention` を足して Save**、そのうえで
-**Reinstall to Workspace** する。必要なスコープは `app_mention:read` と `chat:write`。
-
-**Socket Mode は Off にする。** ON のままだと Slack は WebSocket でしか配信せず、
-Request URL が Verified でも API Gateway には何も届かない（§10-22）。
-
-届いているかは ingress のログで分かる（**API Gateway に到達していなければ Slack 側の設定**）:
-
-```sh
-aws logs tail /aws/lambda/<SlackIngress の関数名> --follow
-```
-
-ツールを Lambda に出して Gateway の MCP ターゲットにする（L3a）:
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiToolsStack -c runtimeRoleArn=<出力された RoleArn>
-```
-
-インバウンド認証は **`AWS_IAM`**。Cognito は使わない（トークンの取得も更新も無く、
-呼べるのは `bedrock-agentcore:InvokeGateway` を持つ主体だけ）。エージェントを通さずに
-MCP を直接叩いて確かめる:
-
-```sh
-uv run python code/scripts/check_gateway.py
-```
-
-エージェントを Gateway 経由に差し替える（L3b）。`agentcore.json` の `envVars` に
-`KAI_TOOLS=gateway` を足してデプロイし直す:
-
-```sh
-npx -y @aws/agentcore@latest deploy --target personal --yes
-uv run python code/scripts/run_demo_script.py --runtime --repeat 3
-```
-
-`KAI_TOOLS` を `local` に戻せば、**同じコードのまま**プロセス内 `@tool` に戻る
-（§4.3 の退避ライン）。差し替わるのはツールの呼ばれ方だけで、`core.py` の I/F も
-`prompts.py` も動かない。
-
-`run_demo_script.py` は台本 4 問（矛盾／superseded／暗黙知／根拠なし）を流し、
-期待する doc_id を根拠に挙げているかを機械的に判定する。**当日前にこれを複数回流して
-回答が安定していることを確認する。**
-
-### 書き戻し（起案）を用意する（L4a）
-
-エージェントの出力を正本に戻す経路。**PR を立てるところまでで、マージするのは人。**
-正本は別リポジトリ（[kai-knowledge](https://github.com/Yusuke-Shimizu/kai-knowledge)）に
-分けてあり、そこの ruleset で「PR 必須・承認 1 件・必須チェック 2 つ」を掛けている。
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiWritebackStack
-uv run python code/scripts/check_propose.py --dry-run    # 受け付けない側だけ（GitHub に触らない）
-```
-
-`KaiWritebackStack` も **Secrets Manager の箱だけ作り、値は入れない**。GitHub App の
-作成と秘密鍵の投入は [docs/github_app.md](docs/github_app.md) にまとめてある
-（**App の作成はブラウザでしかできない**）。
-
-**この段では Gateway に登録しない。** エージェントからは見えないので、台本 4 問の
-挙動は変わらない（L1b・L3a と同じ「作るだけ作って差し替えない」形）。
-
-### 起案をエージェントから呼べるようにする（L4b）
-
-Gateway に 2 つめのターゲットとして載せる。**既定は off**（載せると `tools/list` が
-2 → 4 になり、エージェントの挙動が変わりうるため）:
-
-```sh
-npx -y aws-cdk@2.1134.0 deploy KaiWritebackStack -c writebackTarget=on
-```
-
-判定は 2 段。**まずエージェントを通さずに** `tools/list` を見て、そのあと台本を流す:
-
-```sh
-uv run python code/scripts/check_gateway.py            # 4 つ出ること
-uv run python code/scripts/run_demo_script.py --runtime --repeat 2
-```
-
-`-c writebackTarget=off` に戻せば L4a の状態（エージェントからは見えない）に戻る。
-**Runtime の再デプロイは要らない** ―― ツールは実行時に `tools/list` で拾うため。
-
-### 環境変数
-
-| 変数 | 既定 | 用途 |
-| --- | --- | --- |
-| `KAI_KNOWLEDGE_SOURCE` | `local` | 正本の読み口。`s3` に切り替えると S3 を読む |
-| `KAI_KNOWLEDGE_BUCKET` | — | `s3` のときのバケット名 |
-| `KAI_SEARCH` | `local` | 検索の実装。`kb` にすると Managed KB の Retrieve を使う |
-| `KAI_TOOLS` | `local` | ツールの呼ばれ方。`gateway` にすると Gateway 経由の MCP になる |
-| `KAI_GATEWAY_URL` | — | 省略時は `KaiToolsStack` の出力から引く |
-| `KAI_KB_ID` | — | `kb` のときの Knowledge Base ID |
-| `KAI_RERANK` | `managed` | マネージド reranker。`none` で切る |
-| `KAI_MODEL_ID` | `global.anthropic.claude-sonnet-5` | Bedrock の推論プロファイル |
-| `KAI_WRITEBACK_REPO` | `Yusuke-Shimizu/kai-knowledge` | 起案の PR を出す先 |
-| `KAI_WRITEBACK_BASE` | `main` | PR の宛先ブランチ |
-| `KAI_GITHUB_APP_SECRET_ID` | `kai/github-app` | GitHub App の App ID と秘密鍵 |
-| `KAI_PROPOSAL_LABEL` | `proposed-by-agent` | 起案 PR に付けるラベル |
-| `KAI_MAX_OPEN_PROPOSALS` | `5` | open な起案がこれ以上あれば起案しない |
-| `AWS_REGION` | `ap-northeast-1` | リージョン |
-
 ## セットアップ
 
 clone 後に一度だけ実行する。どちらも git config / direnv のローカル設定なので、
@@ -306,6 +65,217 @@ brew install direnv gitleaks
 ```
 
 `direnv` は shell hook の設定も必要（`eval "$(direnv hook zsh)"` を `.zshrc` に）。
+
+## ローカルで動かす
+
+```sh
+uv sync --extra dev
+```
+
+ツール単体（AWS 不要）:
+
+```sh
+uv run python -m tools.core "マルチテナント 物理分離"
+uv run python -m tools.core --doc DEC-003a
+uv run pytest
+```
+
+エージェント（Bedrock を呼ぶ。ツールはプロセス内 `@tool`、正本は `knowledge_base/` 直読み）:
+
+```sh
+uv run python code/scripts/ask.py "非同期処理は Step Functions で組む予定です"
+uv run python code/scripts/run_demo_script.py --repeat 3
+```
+
+## 構築手順（AWS に全部作る）
+
+L4b まで済んだ状態を一度に作る順番。段ごとの経緯は上の表のとおりで、ここでは追わない。
+CDK CLI は `npx -y aws-cdk@2.1134.0` で固定している（`aws-cdk-lib` 2.263 が CLI 2.1134
+以上を要求し、グローバルに入れた CLI がそれより古いことがあるため）。
+
+順番が決まっている理由は 2 つ。**KB ID は Runtime の環境変数に要り、Runtime のロール ARN は
+KB・Tools スタックの権限付与に要る**。なので KB → Runtime → 残り全部、の順になる。
+
+### 1. KB を作って正本を入れる
+
+```sh
+npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack
+uv run python code/scripts/seed_knowledge.py
+```
+
+`seed_knowledge.py` は S3 に同期し、Ingestion job を起こして完了まで待つ（`--no-ingest`
+で同期だけ）。バケット名はスタックの出力から自動で引く。スタックの出力 `KnowledgeBaseId`
+を**控える**（`SeedKnowledgeRoleArn` も 7 で使う）。
+
+この時点では Runtime がまだ無いので、synth 冒頭の `runtimeRoleArn が無い` 警告は無視してよい。
+
+### 2. AgentCore Runtime をデプロイする
+
+[agentcore/agentcore.json](agentcore/agentcore.json) の `envVars` の `KAI_KB_ID` を
+1 で控えた ID に書き換える（`KAI_SEARCH=kb` / `KAI_KNOWLEDGE_SOURCE=s3` /
+`KAI_TOOLS=gateway` は設定済み）。
+
+```sh
+cp agentcore/aws-targets.json.example agentcore/aws-targets.json   # 自分のアカウントを書く
+npx -y @aws/agentcore@latest deploy --target personal --yes
+```
+
+出力の **RoleArn と RuntimeArn を控える**。Gateway はまだ無いが、ツールは実行時に
+`tools/list` で拾うので、あとから Gateway を作れば Runtime の再デプロイは要らない。
+
+### 3. Runtime のロール ARN を固定する
+
+```sh
+echo 'export KAI_RUNTIME_ROLE_ARN=<RoleArn>' >> .envrc.local && direnv allow
+```
+
+以降の CDK デプロイはすべてこれを読む。**付け忘れると Runtime ロールの権限が差分として
+消える**（`bedrock:Retrieve` / `s3:GetObject` / `InvokeGateway` / `DescribeStacks`）。
+CDK は成功してしまい、エージェントが 500 を返すまで気づけない。`cdk diff` に
+`[-] AWS::IAM::Policy RuntimeRole/Policy` が出たらそれ。`KaiWritebackStack` は
+`KaiToolsStack` → `KaiKnowledgeStack` に依存するので、**どのスタックを指定しても
+3 つとも更新される**（2026-08-09 にこれで台本が 0/8 になった）。
+
+`-c runtimeRoleArn=<RoleArn>` を毎回付けても同じだが、環境変数の方が付け忘れない。
+
+### 4. 残りのスタックを全部デプロイする
+
+```sh
+npx -y aws-cdk@2.1134.0 deploy --all -c runtimeArn=<RuntimeArn> -c writebackTarget=on
+```
+
+これで次が揃う:
+
+| スタック | 中身 |
+| --- | --- |
+| `KaiKnowledgeStack` | S3・Managed KB・Runtime ロールへの読み取り権限・CI 用の OIDC ロール |
+| `KaiToolsStack` | ツール Lambda と Gateway（インバウンド認証は `AWS_IAM`。Cognito は使わない） |
+| `KaiWritebackStack` | 起案 Lambda と GitHub App のシークレット箱。`writebackTarget=on` で Gateway の 2 つめのターゲットに載る |
+| `KaiSlackStack` | API GW + ingress / worker Lambda と Slack のシークレット箱。`runtimeArn` を渡したときだけ作られる |
+
+Runtime ロールには `s3:PutObject` を与えない（エージェントは read-only。§5.2）。
+
+### 5. 秘密値を入れる（本人が手で）
+
+`KaiSlackStack` と `KaiWritebackStack` は **Secrets Manager の箱だけ作り、値は入れない**
+（`REPLACE_ME` のまま）。
+
+Slack:
+
+```sh
+aws secretsmanager put-secret-value --secret-id kai/slack \
+  --secret-string '{"bot_token":"xoxb-...","signing_secret":"..."}'
+```
+
+GitHub App: 作成と秘密鍵の投入は [docs/github_app.md](docs/github_app.md) にまとめてある
+（**App の作成はブラウザでしかできない**）。正本は別リポジトリ
+（[kai-knowledge](https://github.com/Yusuke-Shimizu/kai-knowledge)）で、ruleset で
+「PR 必須・承認 1 件・必須チェック 2 つ」を掛けている。**起案は PR を立てるところまでで、
+マージするのは人。**
+
+### 6. Slack App を設定する
+
+- 出力された `SlackEventsUrl` を **Event Subscriptions** の Request URL に登録する
+- **Subscribe to bot events に `app_mention` を足して Save** し、**Reinstall to Workspace** する
+- スコープは `app_mention:read` と `chat:write`
+- **Socket Mode は Off にする。** ON のままだと Slack は WebSocket でしか配信せず、
+  Request URL が Verified でも API Gateway には何も届かない（§10-22）
+
+### 7. 正本の同期を CI に任せる
+
+```sh
+gh secret set AWS_SEED_ROLE_ARN --body <KaiKnowledgeStack の SeedKnowledgeRoleArn>
+```
+
+以降、`knowledge_base/` を触る PR が main にマージされると
+[seed-knowledge.yml](.github/workflows/seed-knowledge.yml) が `seed_knowledge.py` →
+`check_retrieve.py` を流し、**引き当てまで**確かめる（Ingestion が COMPLETE でも引けるとは
+限らないため）。PR の側では AWS に触らず `--dry-run` で front matter を検証するだけなので、
+壊れた Markdown は**マージ前に**落ちる。
+
+ロールは GitHub の OIDC で引き受ける（アクセスキーは置かない）。信頼するのは
+**このリポジトリの main の ref だけ**で、権限も `knowledge_base/` prefix への
+読み書きと Ingestion job の起動に限る。`raw/` には触れない。
+
+別のリポジトリで使うなら、信頼する `sub` の prefix を確認して差し替える:
+
+```sh
+gh api /repos/<owner>/<name>/actions/oidc/customization/sub   # sub_claim_prefix を見る
+npx -y aws-cdk@2.1134.0 deploy KaiKnowledgeStack -c githubSubPrefixes=<その値>
+```
+
+GitHub は prefix を名前ベース（`repo:owner/name`）から ID ベース
+（`repo:owner@123/name@456`）へ移行中で、**どちらが発行されるかはリポジトリごとに違う**。
+食い違うと `Not authorized to perform sts:AssumeRoleWithWebIdentity` で落ちる。
+OIDC プロバイダはアカウントに 1 つしか作れないため CDK では作らず ARN で参照している。
+無いアカウントで使うなら先に `aws iam create-open-id-connect-provider` が要る。
+
+### 8. 確かめる
+
+下から順に、**エージェントを通さない確認を先に**やる。落ちた層がそのまま分かる。
+
+```sh
+uv run python code/scripts/check_retrieve.py --show           # KB の引き当て
+uv run python code/scripts/check_gateway.py                   # Gateway の tools/list が 4 つ出ること
+uv run python code/scripts/check_propose.py --dry-run         # 起案の受け付けない側（GitHub に触らない）
+uv run python code/scripts/run_demo_script.py --runtime --repeat 3   # Runtime で台本 4 問
+```
+
+`run_demo_script.py` は台本 4 問（矛盾／superseded／暗黙知／根拠なし）を流し、
+期待する doc_id を根拠に挙げているかを機械的に判定する。**当日前にこれを複数回流して
+回答が安定していることを確認する。**
+
+最後に Slack でボットにメンションする。返事が無ければ ingress のログを見る
+（**API Gateway に到達していなければ Slack 側の設定**）:
+
+```sh
+aws logs tail /aws/lambda/<SlackIngress の関数名> --follow
+```
+
+## 運用
+
+### doc を消したとき
+
+**doc を消した回は、索引からも消えたことを確認してから終わる。** Ingestion job が
+「削除 0 件」で COMPLETE したのに索引には残っていた、という取りこぼしを一度観測して
+いるため（間欠的で、同じ手順でも再現しない）。放っておくと**正本から消えた doc が
+エージェントの検索で返り続ける**ので、静かに間違える。
+
+`seed_knowledge.py` は確認して消えていればそれで終わり（Ingestion は 1 回）。残っていた
+ときだけ取り込み直してもう一度確認し、それでも残れば異常終了する。**回数ではなく状態で
+判断する**ので、「消えたはずだが確認していない」状態にはならない。
+
+### 一部を元に戻す（退避ライン）
+
+| 戻したいもの | やり方 | Runtime 再デプロイ |
+| --- | --- | --- |
+| 起案ツールをエージェントから隠す（L4a 相当） | `npx -y aws-cdk@2.1134.0 deploy --all -c runtimeArn=<RuntimeArn> -c writebackTarget=off` | 不要（`tools/list` が 2 つに戻る） |
+| ツールをプロセス内 `@tool` に戻す（§4.3） | `agentcore.json` の `KAI_TOOLS` を `local` にしてデプロイし直す | 要 |
+
+`KAI_TOOLS` を切り替えても**同じコードのまま**で、差し替わるのはツールの呼ばれ方だけ。
+`core.py` の I/F も `prompts.py` も動かない。
+
+ローカルから段ごとの読み口を試すときは環境変数で切り替える
+（`KAI_KNOWLEDGE_SOURCE=s3` で S3 直読み、`KAI_SEARCH=kb KAI_KB_ID=...` で KB の Retrieve）。
+
+## 環境変数
+
+| 変数 | 既定 | 用途 |
+| --- | --- | --- |
+| `KAI_KNOWLEDGE_SOURCE` | `local` | 正本の読み口。`s3` に切り替えると S3 を読む |
+| `KAI_KNOWLEDGE_BUCKET` | — | `s3` のときのバケット名 |
+| `KAI_SEARCH` | `local` | 検索の実装。`kb` にすると Managed KB の Retrieve を使う |
+| `KAI_TOOLS` | `local` | ツールの呼ばれ方。`gateway` にすると Gateway 経由の MCP になる |
+| `KAI_GATEWAY_URL` | — | 省略時は `KaiToolsStack` の出力から引く |
+| `KAI_KB_ID` | — | `kb` のときの Knowledge Base ID |
+| `KAI_RERANK` | `managed` | マネージド reranker。`none` で切る |
+| `KAI_MODEL_ID` | `global.anthropic.claude-sonnet-5` | Bedrock の推論プロファイル |
+| `KAI_WRITEBACK_REPO` | `Yusuke-Shimizu/kai-knowledge` | 起案の PR を出す先 |
+| `KAI_WRITEBACK_BASE` | `main` | PR の宛先ブランチ |
+| `KAI_GITHUB_APP_SECRET_ID` | `kai/github-app` | GitHub App の App ID と秘密鍵 |
+| `KAI_PROPOSAL_LABEL` | `proposed-by-agent` | 起案 PR に付けるラベル |
+| `KAI_MAX_OPEN_PROPOSALS` | `5` | open な起案がこれ以上あれば起案しない |
+| `AWS_REGION` | `ap-northeast-1` | リージョン |
 
 ## AWS
 
