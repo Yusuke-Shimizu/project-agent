@@ -8,6 +8,30 @@ requires-python = ">=3.12"
 # 全部ここに置く（§10-14）。
 dependencies = [
     "strands-agents>=1.50.2",
+    # `tools/gateway.py` が直 import する。strands 経由で入ってはいるが、
+    # **Runtime は dependencies だけを見る**ので自分で宣言する。
+    #
+    # **上限 `<2.0.0` がこの行の本体。** gateway.py が使う
+    # `streamablehttp_client(url, auth=...)` は mcp 1.x で非推奨になり、
+    # **mcp 2.x では削除された**（import すると ImportError）。後継の
+    # `streamable_http_client` に `auth` 引数は無く、署名付きの
+    # `httpx.AsyncClient` を `http_client` に渡す形に書き替えが要る
+    # （手順は docs/mcp_streamable_migration.md）。
+    #
+    # そしてこれは**こちらのコードだけの問題ではない**。strands 1.50.2 自身が
+    # `mcp_client.py` で旧名をモジュールレベルで import しているので、
+    # mcp 2 が入ると **strands ごと起動時に落ちる**。いまは strands の
+    # `mcp<2.0.0,>=1.23.0` が壁になっているが、それは strands 側の都合で
+    # 付いている上限なので、自分で持つ。
+    #
+    # **1.x に留まる限り旧 API はそのまま動く**（非推奨の警告が出るだけ）。
+    # 下限は strands の指定と同じ。書き替えるのは mcp 2 に上げるときで、
+    # そのときこの上限を外すのが着手の合図になる
+    "mcp>=1.23.0,<2.0.0",
+    # 同じく gateway.py が直 import する（`SigV4(httpx.Auth)`）。
+    # 範囲は strands の指定と同じで、**解決結果は今日の時点では変わらない**。
+    # 直接依存だと明示して、strands が httpx を落としても Runtime が壊れないようにする
+    "httpx>=0.28.1,<1.0.0",
     "boto3>=1.35.0",
     "pyyaml>=6.0",
     # BedrockAgentCoreApp（/invocations・/ping・HealthyBusy）
